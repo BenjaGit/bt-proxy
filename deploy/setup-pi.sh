@@ -119,7 +119,12 @@ step "System"
 # Subshell: os-release definerer selv NAME og ville overskrive vores.
 (. /etc/os-release; echo "$PRETTY_NAME / $(uname -m) / kernel $(uname -r)")
 vcgencmd get_throttled || true
-sudo hostnamectl set-hostname "$NAME" && echo "hostname: $NAME"
+# /etc/hosts følger ikke med hostnamectl; uden linjen advarer hvert sudo-kald med "unable to
+# resolve host". Begge dele i ét sudo-kald, så sudo slår det gamle navn op, mens det findes.
+# shellcheck disable=SC2016
+sudo sh -c 'if grep -q "^127\.0\.1\.1" /etc/hosts; then sed -i "s/^127\.0\.1\.1.*/127.0.1.1 $1/" /etc/hosts
+  else echo "127.0.1.1 $1" >> /etc/hosts; fi; hostnamectl set-hostname "$1"' sh "$NAME" \
+  && echo "hostname: $NAME" && grep '^127\.0\.1\.1' /etc/hosts
 CUR_FREQ=$(grep -E '^arm_freq=' "$CFG" | cut -d= -f2)
 if [ "$CUR_FREQ" != "$ARM_FREQ" ]; then
   sudo sed -i '/^arm_freq=/d' "$CFG"
