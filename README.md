@@ -114,6 +114,30 @@ sudo systemctl status bt-proxy
 journalctl -u bt-proxy -f
 ```
 
+### Updating a Pi with the read-only overlay, without rebooting
+
+`deploy/setup-pi.sh` refuses to run under the overlay (overlay off, reboot, run,
+overlay on, reboot). For a new tag, possibly with a new `uv.lock`, it is enough to
+update the live layer and mirror it into the lower one, which is mounted at
+`/media/root-ro` and becomes `/` again after a reboot:
+
+```bash
+cd /opt/bt-proxy; L=/media/root-ro/opt/bt-proxy; T=<tag>
+git fetch -q --tags && git checkout -q $T
+sudo chown -R "$USER": .venv          # bt-proxy runs as root and leaves root-owned .pyc files
+~/.local/bin/uv sync --locked -q
+sudo mount -o remount,rw /media/root-ro
+git -C $L fetch -q --tags && git -C $L checkout -q $T
+sudo rsync -a --delete /opt/bt-proxy/.venv/ $L/.venv/
+sudo diff -rq --exclude=__pycache__ /opt/bt-proxy/.venv $L/.venv   # must print nothing
+sudo mount -o remount,ro /media/root-ro
+sudo systemctl restart bt-proxy
+```
+
+The `.venv` paths are the same in both layers, so the mirrored copy works after a
+reboot. A tag without dependency changes needs only the two `git checkout` lines
+and the restart.
+
 ## Scanning modes: active vs passive
 
 Home Assistant requests **passive** scanning by default. bt-proxy honours
