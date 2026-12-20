@@ -7,6 +7,10 @@ Bestilt af homeassistant (danfoss-trv-roed) 20/12-2026. Analysen:
 
 1. Opfølgning omkring 3/1-2027: tæl `Opcode 0x200e`, `Closing untracked link` og hængninger over 1 t i
    hubben. Hver "Closing untracked link" kort efter en 0x200e er et udfald, der ikke skete.
+2. Samme dag: tjek afhængighederne. `uv lock --upgrade --dry-run` (eller sammenlign `uv.lock`
+   med PyPI) for bleak, dbus-fast og zeroconf. Er der nyt: læs bleak's release notes for
+   BlueZ/connect-ændringer, kør testene, nyt tag, udrul efter README ("Updating a Pi with the
+   read-only overlay") én Pi ad gangen. Derefter kvartalsvis (README, "Running as a Service").
 
 ## Rettelsen (`v1.0.3-benjagit.12`)
 

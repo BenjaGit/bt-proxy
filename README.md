@@ -96,8 +96,10 @@ The unit runs the virtualenv that `uv sync` creates in `/opt/bt-proxy/.venv`, so
 `uv sync --locked` and restart the service.
 
 The fork commits `uv.lock`, so every Pi runs the same tested versions of bleak,
-dbus-fast and zeroconf. To move to newer versions: `uv lock --upgrade`, run the
-tests, commit the lock, tag, and deploy.
+dbus-fast and zeroconf. Check for newer versions about once a quarter, or sooner
+when a bug points at bleak or a BlueZ/kernel update changes behaviour:
+`uv lock --upgrade`, read bleak's release notes for BlueZ and connect changes, run
+the tests, commit the lock, tag, and deploy one Pi at a time.
 
 Copy the unit file and enable it:
 
