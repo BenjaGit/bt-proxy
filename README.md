@@ -222,6 +222,22 @@ bt-proxy tries to detect these conditions, log a recovery hint, and back off so 
 recovers once the underlying issue clears — but it wont 
 reset the adapter or restart `bluetoothd` itself (those are host-level actions).
 
+### Links nobody owns
+
+A connect that times out is cancelled, but the controller may have set the link
+up already (`dmesg`: `hci0: Opcode 0x200e failed: -16`, the cancel was refused).
+BlueZ then holds a link the proxy doesn't know about. The peripheral thinks it is
+connected and stops advertising, so Home Assistant loses it until the link dies
+or the device is power-cycled.
+
+bt-proxy closes such links itself. A few seconds after a failed connect it checks
+that address, and every 30 s it checks all devices that BlueZ or the kernel report
+as connected. A link the proxy neither holds nor is connecting, and that stays
+untracked for 10 s, is disconnected through BlueZ. If it is still up 2 s later,
+the proxy sends an HCI Disconnect for it. Each close logs
+`Closing untracked link <MAC> (...)`. `--untracked-check-interval` (or
+`BT_PROXY_UNTRACKED_CHECK_INTERVAL`) sets the interval; `0` turns both checks off.
+
 ### Optional: auto-recover an unresponsive `bluetoothd` (watchdog)
 
 If you want an automatic, albeit somewhat primitive  recovery from the unresponsive daemon

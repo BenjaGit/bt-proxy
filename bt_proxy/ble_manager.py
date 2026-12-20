@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import logging
+import socket
+import struct
 import time
 from typing import Any, Callable
 
 from bleak import BleakClient, BleakScanner
 from bleak.assigned_numbers import AdvertisementDataType
 from bleak.exc import BleakError
+from bleak.backends.bluezdbus.manager import get_global_bluez_manager
 from bleak.backends.bluezdbus.version import _get_bluetoothctl_version
 
 try:  # bleak >= 2.0: typed "Bluetooth not available" exception + reason enum
@@ -105,6 +109,36 @@ IDLE_DISCONNECT_TIMEOUT = 60.0
 IDLE_CHECK_INTERVAL = 5.0
 IDLE_DISCONNECT_WAIT = 10.0
 
+# A link BlueZ or the kernel holds, but the proxy does not track, is closed.
+# Seen 19/12-2026: a connect timed out, the proxy cancelled it, and the
+# controller had set the link up already (dmesg "hci0: Opcode 0x200e failed:
+# -16", LE Create Connection Cancel refused). Nobody owned the link, so the
+# idle close above never saw it, and a Danfoss eTRV sat "connected" without
+# advertising for 31 hours. Two checks:
+# - a few seconds after every failed connect, for that address;
+# - a sweep every UNTRACKED_CHECK_INTERVAL seconds over every connected
+#   device, which closes links that have been untracked for UNTRACKED_GRACE
+#   (a link the proxy is releasing itself is untracked for a moment).
+# Both read state the proxy already has (bleak's mirror of BlueZ) or one ioctl,
+# so they are cheap at one connect a minute per thermostat. Links the proxy is
+# connecting or holds for the client are never touched.
+UNTRACKED_CHECK_INTERVAL = 30.0
+UNTRACKED_GRACE = 10.0
+UNTRACKED_RECHECK_DELAY = 3.0
+# Time BlueZ gets to take the link down before the kernel is asked directly.
+UNTRACKED_SETTLE = 2.0
+
+# Linux HCI ioctl and constants (include/net/bluetooth/hci.h, hci_core.h).
+HCIGETCONNLIST = 0x800448D4  # _IOR('H', 212, int)
+HCI_MAX_CONN_LIST = 32
+HCI_CONN_INFO = struct.Struct("=H6sBBHI")  # handle, bdaddr, type, out, state, link_mode
+HCI_LE_LINK = 0x80
+HCI_STATE_CONNECTED = 1  # BT_CONNECTED; 5 (BT_CONNECT) is a connect in flight
+HCI_DISCONNECT = struct.Struct("<BHBHB")  # packet type, opcode, length, handle, reason
+HCI_COMMAND_PKT = 0x01
+HCI_OP_DISCONNECT = 0x0406
+HCI_REASON_REMOTE_USER_TERMINATED = 0x13
+
 # Scanner start can fail transiently — most commonly BlueZ "InProgress" when a
 # previous discovery session hasn't been fully torn down yet. We make a few
 # gentle attempts, releasing the stale session between them, rather than either
@@ -173,6 +207,19 @@ def _is_daemon_wedge_error(error: Exception | None) -> bool:
         return False
     err = str(error)
     return "phantom" in err or "NoReply" in err or "Not connected" in err
+
+
+def _parse_conn_list(buf: bytes) -> dict[str, int]:
+    """MAC -> handle of the established LE links in a HCIGETCONNLIST reply."""
+    _dev_id, count = struct.unpack_from("=HH", buf)
+    links: dict[str, int] = {}
+    for i in range(count):
+        handle, bdaddr, link_type, _out, state, _mode = HCI_CONN_INFO.unpack_from(
+            buf, 4 + i * HCI_CONN_INFO.size
+        )
+        if link_type == HCI_LE_LINK and state == HCI_STATE_CONNECTED:
+            links[":".join(f"{b:02X}" for b in reversed(bdaddr))] = handle
+    return links
 
 
 class LinkDroppedWhileConnecting(BleakError):
@@ -491,6 +538,7 @@ class BLEManager:
         pause_scan_on_connect: bool = False,
         idle_timeout: float = IDLE_DISCONNECT_TIMEOUT,
         connect_timeout: float | None = None,
+        untracked_interval: float = UNTRACKED_CHECK_INTERVAL,
     ):
         self.max_connections = max_connections
         # Time budget for one connect request; None follows CONNECT_TIMEOUT.
@@ -498,6 +546,15 @@ class BLEManager:
         # Seconds a link may sit unused before it is closed; 0 turns it off.
         self._idle_timeout = idle_timeout
         self._idle_task: asyncio.Task | None = None
+        # Seconds between sweeps for untracked links; 0 turns both checks off.
+        self._untracked_interval = untracked_interval
+        self._untracked_task: asyncio.Task | None = None
+        # Untracked connected MAC -> when the sweep first saw it.
+        self._untracked_since: dict[str, float] = {}
+        # MACs being closed right now, so the two checks don't both close one.
+        self._closing_untracked: set[str] = set()
+        self._recheck_tasks: set[asyncio.Task] = set()
+        self._link_read_failed: set[str] = set()
         self._adapter = adapter
         # Experiment (off by default): stop the scanner while a connect is in
         # flight. On a single-radio controller active scanning resumes the
@@ -603,6 +660,7 @@ class BLEManager:
         fine — that's the normal proxy behaviour). Start is retried a few times
         for transient BlueZ errors but never hammered — see the constants.
         """
+        self._ensure_untracked_watchdog()
         if self._scanning:
             return
 
@@ -960,6 +1018,7 @@ class BLEManager:
         connection establishment itself, so there's no need to stop the scanner
         (and toggling it per connect just churns the adapter).
         """
+        self._ensure_untracked_watchdog()
         if len(self._connections) >= self.max_connections:
             logger.warning("No free connection slots")
             return False, 0, -1
@@ -1089,6 +1148,9 @@ class BLEManager:
             # All retries exhausted — record the failure and arm the backoff.
             self._note_connect_failure(address, mac, last_error, attempt)
             self._connections.pop(address, None)
+            # A cancelled connect can still bring the link up (19/12-2026);
+            # look for one once the controller has settled.
+            self._schedule_untracked_recheck(mac)
             return False, 0, -1
         finally:
             self._connecting.discard(address)
@@ -1188,6 +1250,166 @@ class BLEManager:
                 if self._disconnect_callback:
                     self._disconnect_callback(address)
 
+    # --- Links nobody tracks -------------------------------------------------
+
+    @property
+    def _dev_id(self) -> int:
+        adapter = self._adapter or "hci0"
+        return int(adapter[3:]) if adapter[3:].isdigit() else 0
+
+    def _is_ours(self, mac: str) -> bool:
+        """Whether the proxy is connecting to or holding a link to this MAC."""
+        address = proto.mac_to_int(mac)
+        return address in self._connections or address in self._connecting
+
+    def _link_read_failure(self, source: str, error: Exception) -> None:
+        # Say it once per source; the checks then carry on with the other one.
+        if source not in self._link_read_failed:
+            self._link_read_failed.add(source)
+            logger.warning("Cannot read connected devices from %s: %s", source, error)
+
+    async def _bluez_connected(self) -> set[str]:
+        """MACs BlueZ reports as Connected on our adapter.
+
+        Read from bleak's mirror of the BlueZ object tree, which the scanner
+        keeps current from D-Bus signals: no D-Bus call, so it costs nothing
+        and cannot hang on a wedged bluetoothd.
+        """
+        try:
+            bluez = await get_global_bluez_manager()
+            objects = list(bluez._properties.items())
+        except Exception as e:  # noqa: BLE001 - the kernel view still works
+            self._link_read_failure("BlueZ", e)
+            return set()
+        prefix = f"/org/bluez/{self._adapter}/" if self._adapter else "/org/bluez/"
+        connected = set()
+        for path, interfaces in objects:
+            device = interfaces.get("org.bluez.Device1")
+            if path.startswith(prefix) and device and device.get("Connected"):
+                connected.add(str(device.get("Address", "")).upper())
+        return connected
+
+    def _kernel_links(self) -> dict[str, int]:
+        """MAC -> handle of the LE links the kernel has up (as `hcitool con`)."""
+        req = bytearray(
+            struct.pack("=HH", self._dev_id, HCI_MAX_CONN_LIST)
+            + bytes(HCI_CONN_INFO.size * HCI_MAX_CONN_LIST)
+        )
+        try:
+            with socket.socket(
+                socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI
+            ) as sock:
+                fcntl.ioctl(sock.fileno(), HCIGETCONNLIST, req)
+        except Exception as e:  # noqa: BLE001 - BlueZ's view still works
+            self._link_read_failure("the kernel", e)
+            return {}
+        return _parse_conn_list(bytes(req))
+
+    def _hci_disconnect(self, handle: int) -> None:
+        """Send HCI Disconnect for a link handle, past BlueZ."""
+        with socket.socket(
+            socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI
+        ) as sock:
+            sock.bind((self._dev_id,))
+            sock.send(
+                HCI_DISCONNECT.pack(
+                    HCI_COMMAND_PKT,
+                    HCI_OP_DISCONNECT,
+                    3,
+                    handle,
+                    HCI_REASON_REMOTE_USER_TERMINATED,
+                )
+            )
+
+    async def _live_links(self) -> dict[str, int | None]:
+        """Connected MAC -> kernel handle (None when only BlueZ reports it)."""
+        links: dict[str, int | None] = dict.fromkeys(await self._bluez_connected())
+        links.update(self._kernel_links())
+        return links
+
+    async def _close_untracked_link(
+        self, mac: str, handle: int | None, why: str
+    ) -> None:
+        """Take down a link nobody owns: through BlueZ, then in the kernel."""
+        if mac in self._closing_untracked or self._is_ours(mac):
+            return
+        self._closing_untracked.add(mac)
+        try:
+            where = "BlueZ" if handle is None else f"handle {handle}"
+            # Fixed text, counted in the observability hub.
+            logger.warning("Closing untracked link %s (%s, %s)", mac, why, where)
+            await self._bluez_clear_state(mac)  # Device1.Disconnect
+            await asyncio.sleep(UNTRACKED_SETTLE)
+            handle = self._kernel_links().get(mac)
+            if handle is None or self._is_ours(mac):
+                return
+            # BlueZ did not count the link as its own; ask the controller.
+            logger.warning(
+                "Untracked link %s still up after the BlueZ disconnect; "
+                "sending HCI Disconnect for handle %d",
+                mac,
+                handle,
+            )
+            try:
+                self._hci_disconnect(handle)
+            except Exception as e:  # noqa: BLE001 - the next sweep tries again
+                logger.warning("HCI Disconnect of %s failed: %s", mac, e)
+        finally:
+            self._closing_untracked.discard(mac)
+
+    def _schedule_untracked_recheck(self, mac: str) -> None:
+        if self._untracked_interval <= 0:
+            return
+        task = asyncio.ensure_future(self._recheck_after_failed_connect(mac))
+        self._recheck_tasks.add(task)
+        task.add_done_callback(self._recheck_tasks.discard)
+
+    async def _recheck_after_failed_connect(self, mac: str) -> None:
+        await asyncio.sleep(UNTRACKED_RECHECK_DELAY)
+        try:
+            if self._is_ours(mac):
+                return  # the client's retry owns the address now
+            links = await self._live_links()
+            if mac in links:
+                await self._close_untracked_link(
+                    mac, links[mac], "left up by a failed connect"
+                )
+        except Exception:  # noqa: BLE001 - the sweep is the backstop
+            logger.exception("Check after a failed connect to %s failed", mac)
+
+    def _ensure_untracked_watchdog(self) -> None:
+        if self._untracked_interval <= 0:
+            return
+        if self._untracked_task is None or self._untracked_task.done():
+            self._untracked_task = asyncio.ensure_future(
+                self._untracked_watchdog_loop()
+            )
+
+    async def _untracked_watchdog_loop(self) -> None:
+        while True:
+            try:
+                await self._sweep_untracked_links()
+            except Exception:  # noqa: BLE001 - the sweep must keep running
+                logger.exception("Untracked link check failed")
+            await asyncio.sleep(self._untracked_interval)
+
+    async def _sweep_untracked_links(self) -> None:
+        now = time.monotonic()
+        links = await self._live_links()
+        for mac in list(self._untracked_since):
+            if mac not in links or self._is_ours(mac):
+                del self._untracked_since[mac]
+        for mac, handle in links.items():
+            if self._is_ours(mac):
+                continue
+            since = self._untracked_since.setdefault(mac, now)
+            if now - since < UNTRACKED_GRACE:
+                continue
+            del self._untracked_since[mac]
+            await self._close_untracked_link(
+                mac, handle, f"connected but untracked for {now - since:.0f} s"
+            )
+
     async def cleanup(self) -> None:
         """Clean up all connections and stop scanning."""
         if self._scan_rearm_task is not None:
@@ -1196,6 +1418,11 @@ class BLEManager:
         if self._idle_task is not None:
             self._idle_task.cancel()
             self._idle_task = None
+        if self._untracked_task is not None:
+            self._untracked_task.cancel()
+            self._untracked_task = None
+        for task in list(self._recheck_tasks):
+            task.cancel()
         for conn in list(self._connections.values()):
             try:
                 await conn.disconnect()

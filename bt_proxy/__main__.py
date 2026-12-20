@@ -15,7 +15,12 @@ from zeroconf.asyncio import AsyncServiceInfo, AsyncZeroconf
 
 from . import EMULATED_ESPHOME_VERSION
 from .api_server import APIServer
-from .ble_manager import CONNECT_TIMEOUT, IDLE_DISCONNECT_TIMEOUT, BLEManager
+from .ble_manager import (
+    CONNECT_TIMEOUT,
+    IDLE_DISCONNECT_TIMEOUT,
+    UNTRACKED_CHECK_INTERVAL,
+    BLEManager,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +145,7 @@ async def async_main(args: argparse.Namespace) -> None:
         pause_scan_on_connect=args.pause_scan_on_connect,
         idle_timeout=args.idle_timeout,
         connect_timeout=args.connect_timeout,
+        untracked_interval=args.untracked_check_interval,
     )
     if args.pause_scan_on_connect:
         logger.info("Experiment: the BLE scanner is paused while connecting")
@@ -238,6 +244,17 @@ def main() -> None:
         f"(default: {IDLE_DISCONNECT_TIMEOUT:.0f}, 0 = never; also "
         "BT_PROXY_IDLE_TIMEOUT). Links with a notification subscription "
         "are kept.",
+    )
+    parser.add_argument(
+        "--untracked-check-interval",
+        type=float,
+        default=float(
+            os.environ.get("BT_PROXY_UNTRACKED_CHECK_INTERVAL", UNTRACKED_CHECK_INTERVAL)
+        ),
+        help="Seconds between checks for BLE links BlueZ or the kernel hold "
+        "but the proxy does not track; such links are closed (default: "
+        f"{UNTRACKED_CHECK_INTERVAL:.0f}; 0 turns this and the check after "
+        "a failed connect off; also BT_PROXY_UNTRACKED_CHECK_INTERVAL).",
     )
     parser.add_argument(
         "--log-level",
