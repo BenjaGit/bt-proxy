@@ -5,9 +5,7 @@ Bestilt af homeassistant (danfoss-trv-roed) 20/12-2026. Analysen:
 
 ## Næste skridt
 
-1. Rul `v1.0.3-benjagit.12` ud: bt-proxy-1 først, se at aflæsningerne kører, derefter -2, -3, -4.
-2. Svar homeassistant-sessionen (tag, Pi'er, første "Closing untracked link"-linjer).
-3. Opfølgning omkring 3/1-2027: tæl `Opcode 0x200e`, `Closing untracked link` og hængninger over 1 t i
+1. Opfølgning omkring 3/1-2027: tæl `Opcode 0x200e`, `Closing untracked link` og hængninger over 1 t i
    hubben. Hver "Closing untracked link" kort efter en 0x200e er et udfald, der ikke skete.
 
 ## Rettelsen (`v1.0.3-benjagit.12`)
@@ -29,6 +27,25 @@ Bestilt af homeassistant (danfoss-trv-roed) 20/12-2026. Analysen:
 - Slå fra: `BT_PROXY_UNTRACKED_CHECK_INTERVAL=0` i en drop-in (slår begge tjek fra).
 - Kode: `bt_proxy/ble_manager.py` (`_sweep_untracked_links`, `_recheck_after_failed_connect`,
   `_close_untracked_link`). Test: `tests/test_untracked_links.py`.
+
+## I drift
+
+`v1.0.3-benjagit.12` på alle fire Pi'er 20/12, i både det levende og det nedre lag (overlay), uden
+genstart af Pi'erne; kun `systemctl restart bt-proxy`:
+
+| Pi | Genstart (UTC) |
+|---|---|
+| bt-proxy-1 | 14:41:54 |
+| bt-proxy-2 | 15:13:51 |
+| bt-proxy-3 | 15:15:15 |
+| bt-proxy-4 | 15:16:37 |
+
+bt-proxy-1 før/efter (connects lykkedes / forsøgt i alt): 14:05–14:41 45/86 (52 %), 14:45–15:13 36/68
+(53 %). Første 12 min efter genstarten lå på 38 %; det var genstarten, ikke rettelsen (ingen lukninger, samme
+fejltyper: tabt link og timeout). Alle 8 termostater på -1 blev aflæst.
+
+Genstarten på -2 gav to tracebacks fra den gamle proces under nedlukning (BrokenPipe på D-Bus midt i et
+connect). Harmløst og ikke nyt.
 
 ## Verificeret
 
