@@ -21,6 +21,8 @@ from bt_proxy import proto
 
 MAC = "00:04:2F:0F:13:1A"
 ADDRESS = proto.mac_to_int(MAC)
+# conftest.py swaps this out for every test; keep the real one to test it.
+REAL_BLUEZ_CONNECTED = ble_manager.BLEManager._bluez_connected
 
 
 class FakeClient:
@@ -251,7 +253,7 @@ def test_bluez_connected_reads_bleaks_mirror(monkeypatch):
 
     monkeypatch.setattr(ble_manager, "get_global_bluez_manager", fake_get)
     mgr = ble_manager.BLEManager(adapter="hci0")
-    assert asyncio.run(mgr._bluez_connected()) == {"00:04:2F:0F:13:1A"}
+    assert asyncio.run(REAL_BLUEZ_CONNECTED(mgr)) == {"00:04:2F:0F:13:1A"}
 
 
 def test_kernel_connection_list_is_parsed():
