@@ -92,7 +92,7 @@ UPDATE_WEEKDAY=$(echo Mon Tue Wed Thu Fri Sat Sun | cut -d' ' -f"$UPDATE_DAY")
 [ "$KEEPWIFI" = 1 ] && [ "$NET" = wifi ] && { echo "KEEPWIFI=1 giver kun mening med NET=eth eller vlan"; exit 1; }
 [ "$USBWIFI" = 1 ] && [ "$DONGLE" = 1 ] && { echo "Vælg enten USBWIFI=1 eller DONGLE=1"; exit 1; }
 MAC_IF=eth0
-TAG="${TAG:-v1.0.3-benjagit.12}"
+TAG="${TAG:-v1.0.3-benjagit.13}"
 HA_IP="${HA_IP:-192.168.80.40}"
 CFG=/boot/firmware/config.txt
 REBOOT=0
@@ -226,9 +226,12 @@ command -v uv >/dev/null || [ -x ~/.local/bin/uv ] || curl -LsSf https://astral.
 step "bt-proxy ($TAG)"
 [ -d /opt/bt-proxy/.git ] || sudo git clone -q https://github.com/BenjaGit/bt-proxy.git /opt/bt-proxy
 sudo chown -R "$USER": /opt/bt-proxy
+# uv.lock ligger i repoet fra .13. En ældre installation har sin egen, uversionerede
+# uv.lock, som checkout ellers nægter at overskrive.
+git -C /opt/bt-proxy ls-files --error-unmatch uv.lock >/dev/null 2>&1 || rm -f /opt/bt-proxy/uv.lock
 git -C /opt/bt-proxy fetch -q --tags && git -C /opt/bt-proxy checkout -q "$TAG"
 git -C /opt/bt-proxy log -1 --format='commit %h %cd %s' --date=short
-cd /opt/bt-proxy && timeout 900 ~/.local/bin/uv sync -q && echo "uv sync ok"
+cd /opt/bt-proxy && timeout 900 ~/.local/bin/uv sync --locked -q && echo "uv sync ok"
 
 step "systemd: bt-proxy + watchdog"
 sed "s|-m bt_proxy|-m bt_proxy --name $NAME --friendly-name \"$FRIENDLY\" --adapter hci0|" /opt/bt-proxy/bt-proxy.service \

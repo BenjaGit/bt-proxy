@@ -93,7 +93,11 @@ docker run -d \
 The unit runs the virtualenv that `uv sync` creates in `/opt/bt-proxy/.venv`, so
 `uv` doesn't need to be on root's `PATH`. If you cloned somewhere else, adjust
 `WorkingDirectory` and `ExecStart` to match. After pulling updates, re-run
-`uv sync` and restart the service.
+`uv sync --locked` and restart the service.
+
+The fork commits `uv.lock`, so every Pi runs the same tested versions of bleak,
+dbus-fast and zeroconf. To move to newer versions: `uv lock --upgrade`, run the
+tests, commit the lock, tag, and deploy.
 
 Copy the unit file and enable it:
 
