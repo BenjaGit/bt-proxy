@@ -55,6 +55,12 @@
 #           kun fra QNETD_PEERS (cluster-knudernes adresser, adskilt af mellemrum).
 #           'pvecm qdevice setup' skriver clusterens certifikat i /etc/corosync/qnetd/nssdb.
 #           Gør det med overlay slået fra; ellers er certifikatet væk efter en genstart.
+# WAKE_MAC  væk en maskine med Wake-on-LAN, når den er tavs (host-wake). Tom = slået fra;
+#           programmet installeres på alle Pi'er, men kører kun, hvor WAKE_MAC er sat. Kræver
+#           NET=eth og, at switchporten tillader VLAN $WAKE_VLAN (standard 80) tagget ved
+#           siden af det utaggede net. Pi'en får ingen IP-adresse på det VLAN.
+#           WAKE_HOST og WAKE_GATEWAY er maskinens og gatewayens adresser på VLAN'et.
+#           Pause under service: 'sudo host-wake pause 120' (minutter), 'sudo host-wake resume'.
 # OVERLAY=1 skrivebeskyttet rod (overlayfs, raspi-config) til sidst, så USB-nøglen/
 #           SD-kortet ikke slides. Alt skrevet efter genstarten ligger i RAM. Opdatering:
 #           'sudo bt-proxy-overlay off' + genstart, opdatér, 'sudo bt-proxy-overlay on' +
@@ -79,6 +85,10 @@ ZIGBEE_PORT="${ZIGBEE_PORT:-6638}"
 ZIGBEE_BAUD="${ZIGBEE_BAUD:-115200}"
 QNETD="${QNETD:-0}"
 QNETD_PEERS="${QNETD_PEERS:-192.168.80.2 192.168.90.20}"
+WAKE_MAC="${WAKE_MAC-}"
+WAKE_HOST="${WAKE_HOST:-192.168.80.2}"
+WAKE_GATEWAY="${WAKE_GATEWAY:-192.168.80.1}"
+WAKE_VLAN="${WAKE_VLAN:-80}"
 LOG_URL="${LOG_URL-https://obs-ingest.coldberg.dk:443/insert/journald}"
 LOG_USER="${LOG_USER:-home}"
 LOG_PASSWORD="${LOG_PASSWORD-}"
@@ -91,8 +101,9 @@ UPDATE_WEEKDAY=$(echo Mon Tue Wed Thu Fri Sat Sun | cut -d' ' -f"$UPDATE_DAY")
 [ "$USBWIFI" = 1 ] && [ "$NET" != wifi ] && { echo "USBWIFI=1 kræver NET=wifi"; exit 1; }
 [ "$KEEPWIFI" = 1 ] && [ "$NET" = wifi ] && { echo "KEEPWIFI=1 giver kun mening med NET=eth eller vlan"; exit 1; }
 [ "$USBWIFI" = 1 ] && [ "$DONGLE" = 1 ] && { echo "Vælg enten USBWIFI=1 eller DONGLE=1"; exit 1; }
+[ -n "$WAKE_MAC" ] && [ "$NET" != eth ] && { echo "WAKE_MAC kræver NET=eth"; exit 1; }
 MAC_IF=eth0
-TAG="${TAG:-v1.0.3-benjagit.13}"
+TAG="${TAG:-v1.0.3-benjagit.14}"
 HA_IP="${HA_IP:-192.168.80.40}"
 CFG=/boot/firmware/config.txt
 REBOOT=0
@@ -606,6 +617,49 @@ if [ "$QNETD" = 1 ]; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq corosync-qnetd >/dev/null && echo "corosync-qnetd ok"
 fi
 
+step "host-wake: $([ -n "$WAKE_MAC" ] && echo "væk $WAKE_HOST på VLAN $WAKE_VLAN" || echo "installeret, slået fra")"
+if [ -f /opt/bt-proxy/deploy/host-wake.py ]; then
+  sudo install -m 755 /opt/bt-proxy/deploy/host-wake.py /usr/local/sbin/host-wake
+  sudo tee /etc/systemd/system/host-wake.service >/dev/null <<EOF
+[Unit]
+Description=Wake $WAKE_HOST with Wake-on-LAN when it goes silent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Environment=WAKE_INTERFACE=eth0.$WAKE_VLAN WAKE_HOST=$WAKE_HOST WAKE_GATEWAY=$WAKE_GATEWAY WAKE_MAC=$WAKE_MAC
+ExecStart=/usr/local/sbin/host-wake run
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+RestrictAddressFamilies=AF_PACKET AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOF
+elif [ -n "$WAKE_MAC" ]; then
+  echo "$TAG har ikke deploy/host-wake.py; vælg et nyere TAG"; exit 1
+fi
+if [ -n "$WAKE_MAC" ]; then
+  # Kun lag 2: ingen adresse på VLAN'et, så Pi'en kan ikke nås eller selv nå noget dér.
+  WAKE_OPTS=(ipv4.method disabled ipv6.method disabled connection.autoconnect yes connection.autoconnect-retries 0)
+  if nmcli -t -f NAME con show | grep -qx host-wake; then
+    sudo nmcli con modify host-wake vlan.id "$WAKE_VLAN" connection.interface-name "eth0.$WAKE_VLAN" "${WAKE_OPTS[@]}"
+  else
+    sudo nmcli con add type vlan con-name host-wake ifname "eth0.$WAKE_VLAN" dev eth0 id "$WAKE_VLAN" "${WAKE_OPTS[@]}"
+  fi
+  sudo nmcli con up host-wake >/dev/null && ip -br addr show "eth0.$WAKE_VLAN"
+else
+  sudo systemctl disable --now host-wake 2>/dev/null || true
+  nmcli -t -f NAME con show | grep -qx host-wake && sudo nmcli con delete host-wake
+fi
+
 step "nftables: 6053 kun fra HA ($HA_IP)$([ "$ZIGBEE" = 1 ] && echo ", $ZIGBEE_PORT kun fra HA")$([ "$QNETD" = 1 ] && echo ", 5403 kun fra $QNETD_PEERS")"
 # accept + drop pr. port, så også IPv6 til porten afvises.
 {
@@ -615,6 +669,7 @@ step "nftables: 6053 kun fra HA ($HA_IP)$([ "$ZIGBEE" = 1 ] && echo ", $ZIGBEE_P
   echo '  chain input {'
   echo '    type filter hook input priority 0; policy accept;'
   echo '    iif "lo" accept'
+  [ -n "$WAKE_MAC" ] && echo "    iifname \"eth0.$WAKE_VLAN\" drop"
   echo "    tcp dport 6053 ip saddr $HA_IP accept"
   echo '    tcp dport 6053 drop'
   if [ "$ZIGBEE" = 1 ]; then
@@ -638,12 +693,14 @@ sudo systemctl enable bt-proxy-update-resume.service 2>&1 | grep -v '^Created sy
 [ -n "$LOG_URL" ] && UNITS="$UNITS bt-proxy-journal-forward systemd-journal-upload"
 [ "$ZIGBEE" = 1 ] && UNITS="$UNITS ser2net"
 [ "$QNETD" = 1 ] && UNITS="$UNITS corosync-qnetd"
+[ -n "$WAKE_MAC" ] && UNITS="$UNITS host-wake"
 # shellcheck disable=SC2086
 sudo systemctl enable --now $UNITS 2>&1 | grep -v '^Created symlink' || true
 [ -n "$LOG_URL" ] && sudo systemctl restart bt-proxy-journal-forward systemd-journal-upload
 # enable --now genindlæser ikke en tjeneste, der allerede kører.
 sudo nft -f /etc/nftables.conf
 [ "$ZIGBEE" = 1 ] && sudo systemctl restart ser2net
+[ -n "$WAKE_MAC" ] && sudo systemctl restart host-wake
 sleep 15
 # shellcheck disable=SC2086
 systemctl is-active bluetooth $UNITS
@@ -651,6 +708,7 @@ sudo nft list ruleset | grep dport
 [ "$ZIGBEE" = 1 ] && { ss -Hltn "sport = :$ZIGBEE_PORT" | grep -q . && echo "ser2net lytter på $ZIGBEE_PORT" || echo "ADVARSEL: intet lytter på $ZIGBEE_PORT"; ls -l "$ZIGBEE_DEV" 2>/dev/null || echo "Zigbee-donglen sidder ikke i ($ZIGBEE_DEV findes ikke)"; }
 [ "$QNETD" = 1 ] && { ss -Hltn "sport = :5403" | grep -q . && echo "qnetd lytter på 5403" || echo "ADVARSEL: intet lytter på 5403"; }
 journalctl -u bt-proxy -n 15 --no-pager
+[ -n "$WAKE_MAC" ] && journalctl -u host-wake -n 5 --no-pager
 ip -4 -br addr | grep -v '^lo'
 ip link show "$MAC_IF" | awk -v i="$MAC_IF" '/ether/{print i, "MAC (til DHCP-reservation):", $2}'
 [ "$USBWIFI" = 1 ] && echo "Bluetooth bliver på den indbyggede chip (hci0); tjek efter genstarten: ls /sys/class/bluetooth"

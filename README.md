@@ -307,6 +307,19 @@ sudo systemctl enable --now bt-proxy-watchdog.timer
 > how you run the proxy. Under Docker, point it at the container logs instead,
 > e.g. `docker logs --since 3m bt-proxy 2>&1 | grep -q ...`.
 
+### Optional: wake another machine (`host-wake`)
+
+`deploy/host-wake.py` watches one machine and sends Wake-on-LAN when it goes silent, for example the
+server Home Assistant runs on. `deploy/setup-pi.sh` installs it on every Pi and enables it only where
+`WAKE_MAC` is set. The Pi must be wired, with the machine's VLAN tagged on its switch port; it gets no
+IP address there.
+
+- It checks every minute with ARP, wakes after 5 minutes of silence and then every 5 minutes, at most
+  6 times. The count starts over when the machine has answered again.
+- When the VLAN's gateway is silent too, the fault is on the Pi's side, and it does not wake.
+- Before planned downtime: `sudo host-wake pause 120` (minutes); `sudo host-wake resume` ends it.
+- History: `journalctl -u host-wake` (`DOWN`, `WAKE`, `BACK`, `GAVE UP`, `BLIND`).
+
 ## Architecture
 
 ```
